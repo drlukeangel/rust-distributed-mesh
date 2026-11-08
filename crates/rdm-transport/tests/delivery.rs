@@ -455,7 +455,7 @@ async fn a_request_whose_connection_drops_before_its_ack_is_resent_with_its_iden
     assert_eq!(s.runs.load(Ordering::SeqCst), 1, "dispatched once");
     let seen = s.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].as_ref().map(|c| c.id.delivery_seq), Some(1), "the resend carried the first identity");
+    assert_eq!(seen[0].as_ref().map(|c| c.id.delivery_seq), Some(client.delivery().first_delivery_seq()), "the resend carried the first identity");
 }
 
 /// Cell 2. CONTRACT: a lost ack is repaired by the resend: the repeat arrives after acceptance,
@@ -951,8 +951,8 @@ async fn a_response_of_a_completed_invocation_is_acked_and_one_never_held_is_not
     let mut pending = Vec::new();
     let acked = tokio::time::timeout(Duration::from_secs(2), read_header(&mut recv2, &mut pending)).await.unwrap();
     assert_eq!(acked, Some(TransportHeader::Ack { sender: r.me.clone(), delivery_seq: 2 }), "acked and dropped");
-    // An invocation this caller never held.
-    let never = DeliveryId { sender: client.delivery().me().clone(), delivery_seq: 999 };
+    // An invocation this caller never held: an identity it has not minted.
+    let never = DeliveryId { sender: client.delivery().me().clone(), delivery_seq: client.delivery().first_delivery_seq() + 999 };
     let (mut send3, mut recv3) = conn.open_bi().await.unwrap();
     write(&mut send3, &command_response(&r.me, 3, &never, &CommandReply::Ran { tag: 0, runs: 0 })).await;
     send3.finish().unwrap();
@@ -1138,10 +1138,10 @@ async fn reordering_past_its_positions_or_its_bytes_is_refused() {
     assert!(get(&client.delivery().stats().violations) >= 1);
 }
 
-/// Cell 21. CONTRACT: a new birth of the sender starts its `delivery_seq` at 1 and is dispatched;
+/// Cell 21. CONTRACT: a new birth of the sender is dispatched from its first identity, its own;
 /// the receiver keeps the old birth's window until the view proves that birth ended.
 #[tokio::test]
-async fn a_new_sender_birth_starts_at_one_and_the_old_window_stays_until_its_end_is_proven() {
+async fn a_new_sender_birth_is_dispatched_and_the_old_window_stays_until_the_view_shows_its_end() {
     let s = served().await;
     // The receiver's own view: it learns of the sender's births through it.
     let receiver_view = Arc::new(StaticResolver::new());
@@ -1166,13 +1166,43 @@ async fn a_new_sender_birth_starts_at_one_and_the_old_window_stays_until_its_end
     assert_eq!(ran(&out), Some((21, 1)), "{out:?}");
     let second = sender(&new).await;
     let (out, _) = second.call::<Command>(&s.target(), &run(21, Mode::Apply), &CallOptions::default()).await;
-    assert_eq!(ran(&out), Some((21, 2)), "the new birth's first identity is 1, and it is its own: dispatched");
-    assert_eq!(s.seen.lock().unwrap()[1].as_ref().map(|c| c.id.delivery_seq), Some(1));
+    assert_eq!(ran(&out), Some((21, 2)), "the new birth's first identity is its own: dispatched");
+    assert_eq!(s.seen.lock().unwrap()[1].as_ref().map(|c| c.id.delivery_seq), Some(second.delivery().first_delivery_seq()));
     assert_eq!(s.delivery.window_of(&old).0, 1, "the old birth's window is kept");
     // The view now names the new birth: the old one's end is proven.
     receiver_view.insert(as_birth(&new));
     eventually("the old birth's window is forgotten", Duration::from_secs(2), || s.delivery.window_of(&old).0 == 0).await;
     assert_eq!(s.delivery.window_of(&new).0, 1, "the live birth's window stays");
+}
+
+/// Cell 21b (#343). CONTRACT (node-rpc-envelope.md: "`delivery_seq` is a per-receiver sequence the
+/// sending birth never reuses"): a second process of a sender birth, its first process ended,
+/// starts above every identity the first minted, so the receiver dispatches its call. Must NOT
+/// happen: the second process's first identity equal to one the first process sent, acked as its
+/// duplicate and never answered.
+#[tokio::test]
+async fn a_second_process_of_a_sender_birth_is_dispatched_not_acked_as_the_first_processs_duplicate() {
+    let s = served().await;
+    let birth = Birth { node_id: NodeId::mint(), incarnation: IncarnationId::mint() };
+    let process = || {
+        let resolver = Arc::new(StaticResolver::new());
+        resolver.insert(s.node.clone());
+        let b = birth.clone();
+        async move {
+            let ep = rdm_transport::endpoint::bind(SecretKey::generate(), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+            NodeRpcClient::new(ep, resolver).with_delivery(Delivery::with_pacing(b, pacing()))
+        }
+    };
+    let first = process().await;
+    let (out, _) = first.call::<Command>(&s.target(), &run(21, Mode::Apply), &CallOptions::default()).await;
+    assert_eq!(ran(&out), Some((21, 1)), "{out:?}");
+    let first_minted = first.delivery().first_delivery_seq() + first.delivery().minted();
+    drop(first);
+    let second = process().await;
+    assert!(second.delivery().first_delivery_seq() >= first_minted, "the second process starts above the first's identities: {} < {first_minted}", second.delivery().first_delivery_seq());
+    let (out, _) = second.call::<Command>(&s.target(), &run(21, Mode::Apply), &CallOptions::default()).await;
+    assert_eq!(ran(&out), Some((21, 2)), "the second process's call is dispatched: {out:?}");
+    assert_eq!(s.runs.load(Ordering::SeqCst), 2, "each process's call ran once");
 }
 
 /// Cell 22. CONTRACT (node-rpc.md §31, §43): a response frame its consumer has read but not yet
@@ -1235,14 +1265,14 @@ fn every_return_of_a_requests_attempt_task_is_spanned_with_its_path() {
                 // Served: the reply completes the invocation on the attempt's stream.
                 let s = served().await;
                 let (client, _) = client_of(&[&s.node]).await;
-                let served_id = DeliveryId { sender: client.delivery().me().clone(), delivery_seq: 1 };
+                let served_id = DeliveryId { sender: client.delivery().me().clone(), delivery_seq: client.delivery().first_delivery_seq() };
                 let (out, _) = client.call::<Command>(&s.target(), &run(23, Mode::Apply), &budget(Duration::from_secs(5))).await;
                 assert_eq!(ran(&out), Some((23, 1)), "{out:?}");
 
                 // Reset: the receiver reads the whole request, then resets its reply direction.
                 let mut r = raw().await;
                 let (client, _) = client_of(&[&r.node]).await;
-                let reset_id = DeliveryId { sender: client.delivery().me().clone(), delivery_seq: 1 };
+                let reset_id = DeliveryId { sender: client.delivery().me().clone(), delivery_seq: client.delivery().first_delivery_seq() };
                 let target = NodeTarget::ExactNode(r.node.node_id.clone());
                 let call = tokio::spawn(tracing::Instrument::instrument(
                     async move { client.call::<Command>(&target, &run(23, Mode::Apply), &budget(Duration::from_secs(5))).await.0 },
@@ -1260,7 +1290,7 @@ fn every_return_of_a_requests_attempt_task_is_spanned_with_its_path() {
                 let gone = raw().await;
                 let (client, resolver) = client_of(&[&gone.node]).await;
                 let cd = client.delivery().clone();
-                let gone_id = DeliveryId { sender: cd.me().clone(), delivery_seq: 1 };
+                let gone_id = DeliveryId { sender: cd.me().clone(), delivery_seq: cd.first_delivery_seq() };
                 let target = NodeTarget::ExactNode(gone.node.node_id.clone());
                 let call = tokio::spawn(tracing::Instrument::instrument(
                     async move { client.call::<Command>(&target, &run(23, Mode::Apply), &budget(Duration::from_secs(20))).await.0 },

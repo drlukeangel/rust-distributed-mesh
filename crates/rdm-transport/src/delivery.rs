@@ -341,6 +341,18 @@ impl std::fmt::Debug for Delivery {
     }
 }
 
+/// The first `delivery_seq` this process's delivery state mints: its start time in milliseconds since
+/// the Unix epoch, times 1,000,000, plus 1. A second process of the same birth (a launch of a birth an
+/// earlier process already ran, R-JN1's last-accepted name) starts above every `delivery_seq` the
+/// earlier one minted, so a receiver never takes its frames for that process's duplicates
+/// (node-rpc-envelope.md: "`delivery_seq` is a per-receiver sequence the sending birth never
+/// reuses"). It holds while a process mints fewer than a million identities a millisecond of its
+/// life; the leading digits of an identity read as its process's start time.
+fn first_delivery_seq() -> u64 {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    ms.saturating_mul(1_000_000).saturating_add(1)
+}
+
 /// A process that is no node (a probe, an external client) mints a birth of its own once: its
 /// identities need only be unique for its life.
 pub(crate) fn minted_birth() -> Birth {
@@ -360,7 +372,7 @@ impl Delivery {
                 me,
                 pacing,
                 st: Mutex::new(St {
-                    send: SendWindow::new(),
+                    send: SendWindow::starting_at(first_delivery_seq()),
                     sent: HashMap::new(),
                     recv: HashMap::new(),
                     calls: HashMap::new(),
@@ -441,9 +453,14 @@ impl Delivery {
         }
     }
 
+    /// The first `delivery_seq` this process mints ([`first_delivery_seq`]).
+    pub fn first_delivery_seq(&self) -> u64 {
+        self.inner.st.lock().unwrap().send.first()
+    }
+
     /// How many identities this birth has minted.
     pub fn minted(&self) -> u64 {
-        self.inner.st.lock().unwrap().send.next() - 1
+        self.inner.st.lock().unwrap().send.minted()
     }
 
     // ---- live connections ----
@@ -631,12 +648,14 @@ impl Delivery {
     }
 
     /// Has the invocation `id`, which this process does not hold open, completed? Its own: minted and
-    /// no longer open. A carried one: completed here and not yet forgotten. Another birth of this
-    /// node: that receiving birth has ended. Anything else was never held.
+    /// no longer open. Its birth's, below this process's first `delivery_seq`: an earlier process of
+    /// the birth minted it, and that process has ended. A carried one: completed here and not yet
+    /// forgotten. Another birth of this node: that receiving birth has ended. Anything else was never
+    /// held.
     fn completed(&self, st: &St, id: &DeliveryId) -> bool {
         let me = &self.inner.me;
         if id.sender == *me {
-            return id.delivery_seq < st.send.next() && !st.calls.contains_key(id);
+            return id.delivery_seq < st.send.first() || (id.delivery_seq < st.send.next() && !st.calls.contains_key(id));
         }
         if id.sender.node_id == me.node_id {
             return true;
@@ -1413,7 +1432,7 @@ mod tests {
         let attempt = d.mint_once(&[carrier]);
         assert_eq!(d.lowest_unacked(&[carrier]), attempt.id().delivery_seq, "the attempt in flight holds forget_below toward its carrier");
         drop(attempt);
-        assert_eq!(d.lowest_unacked(&[carrier]), d.minted() + 1, "the finished attempt is settled: forget_below toward the carrier moves past it");
+        assert_eq!(d.lowest_unacked(&[carrier]), d.inner.st.lock().unwrap().send.next(), "the finished attempt is settled: forget_below toward the carrier moves past it");
         assert_eq!(d.lowest_unacked(&[receiver]), owed.delivery_seq, "the carried request stays unacked toward its receiver");
     }
 }

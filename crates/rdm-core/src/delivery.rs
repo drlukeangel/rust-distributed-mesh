@@ -23,20 +23,40 @@ pub fn resend_after(attempt: u32, cadence: Duration, floor: Duration, jitter: f6
 /// takes; each receiver sees its own frames in increasing order.
 #[derive(Debug)]
 pub struct SendWindow<R> {
+    first: u64,
     next: u64,
     unacked: HashMap<R, BTreeSet<u64>>,
 }
 
 impl<R: Eq + Hash + Clone> Default for SendWindow<R> {
     fn default() -> Self {
-        Self { next: 1, unacked: HashMap::new() }
+        Self::starting_at(1)
     }
 }
 
 impl<R: Eq + Hash + Clone> SendWindow<R> {
-    /// A new birth's window: its first `delivery_seq` is 1.
+    /// A window whose first `delivery_seq` is 1.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A window whose first `delivery_seq` is `first` (at least 1): a process starts its birth's
+    /// sequence above every one an earlier process of the same birth minted
+    /// (node-rpc-envelope.md: "`delivery_seq` is a per-receiver sequence the sending birth never
+    /// reuses").
+    pub fn starting_at(first: u64) -> Self {
+        let first = first.max(1);
+        Self { first, next: first, unacked: HashMap::new() }
+    }
+
+    /// The window's first `delivery_seq`.
+    pub fn first(&self) -> u64 {
+        self.first
+    }
+
+    /// How many identities this window has minted.
+    pub fn minted(&self) -> u64 {
+        self.next - self.first
     }
 
     /// Mint the next `delivery_seq` for a frame every one of `receivers` may receive (a carried call

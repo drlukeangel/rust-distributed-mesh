@@ -64,7 +64,7 @@ async fn admin_of(env: std::collections::BTreeMap<String, String>) -> Result<rdm
 }
 
 #[test]
-#[ignore = "https://github.com/drlukeangel/rust-distributed-mesh/issues/343"]
+#[ignore = "https://github.com/drlukeangel/rust-distributed-mesh/issues/350"]
 fn a_node_admin_booted_under_the_name_its_mesh_primary_last_accepted_serves_once_its_view_holds_its_exact_birth_under_the_rows_name() {
     if crate::own_process::delegated(module_path!(), "a_node_admin_booted_under_the_name_its_mesh_primary_last_accepted_serves_once_its_view_holds_its_exact_birth_under_the_rows_name") {
         return;
@@ -120,8 +120,9 @@ fn a_node_admin_booted_under_the_name_its_mesh_primary_last_accepted_serves_once
         .expect("node.start registers the stopped birth's join");
         let digest_view = root.topology_view.digest_view.clone();
         let mut digests = digest_view.digest_changes();
+        // The old launch boots under `.2`, the name it was created with, and installs the row's `.3` at its
+        // join (node-mesh-join.md step 7, R-JN1): the router's span below names both.
         let admin = admin_of(env).await.expect("the old launch comes up");
-        assert_eq!(admin.digest.lock().unwrap().node.location(), boot, "the old launch boots under the name it was created with");
         // The mesh-primary admitted the birth under the row's name: the admin publishes it.
         tokio::time::timeout(WRONG, async {
             while digest_view.get(launch.node_id.as_str()).is_none_or(|(d, _)| d.node.location() != row) {

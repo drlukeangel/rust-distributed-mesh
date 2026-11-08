@@ -775,8 +775,9 @@ where
 }
 
 fn one_identity(r: &Rig) -> CallOptions {
-    let id = DeliveryId { sender: r.client.delivery().me().clone(), delivery_seq: 1 };
-    CallOptions { carried: Some(CarriedIdentity { id, forget_below: 1 }), ..options() }
+    let first = r.client.delivery().first_delivery_seq();
+    let id = DeliveryId { sender: r.client.delivery().me().clone(), delivery_seq: first };
+    CallOptions { carried: Some(CarriedIdentity { id, forget_below: first }), ..options() }
 }
 
 async fn repeat_acked_without_dispatch(r: &Rig, second: tokio::task::JoinHandle<()>) -> Result<(), String> {
